@@ -184,9 +184,10 @@ pub fn status() -> Value {
 /// Gives the devices of the stage (GET /api/plugins): the sixteen positions, then the three M477 masters.
 ///
 /// Why: the Tap lists each module's receivers and transmitters, and the circuit board of the stage meters its inputs
-/// and its mix from its master (XTM.WBSps.ca#165). The call is fast: it only reads the stage under its lock.
+/// and its mix from its master (XTM.WBSps.ca#165). The call is fast: it only reads the stage.
 pub fn devices() -> Vec<wbs_plugin::Device> {
-    let stage = lock(stage());
+    // The audio thread waits for this lock: it is held for the copy only.
+    let stage = lock(stage()).clone();
     let mut devices: Vec<wbs_plugin::Device> = stage
         .positions
         .iter()
