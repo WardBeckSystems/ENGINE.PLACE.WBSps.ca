@@ -112,6 +112,7 @@ impl Position {
 /// One M477 master: its format, its level, its live gain, its peaks and its output flow.
 ///
 /// Why: each master makes its own mix of the same positions.
+#[derive(Clone)]
 struct Master {
     format: String,
     master_decibels: f64,
@@ -128,6 +129,7 @@ impl Master {
 }
 
 /// The whole stage: the positions, the masters and the last error of the receivers.
+#[derive(Clone)]
 struct Stage {
     positions: Vec<Position>,
     masters: [Master; MASTERS],
@@ -161,7 +163,8 @@ fn decibels_full_scale(peaks: &[f32]) -> Vec<f64> {
 ///
 /// Why: the face polls it to draw the set and the meters. The signal path and the parameters read it too.
 pub fn status() -> Value {
-    let stage = lock(stage());
+    // The audio thread waits for this lock: it is held for a copy only, and the text is built after that.
+    let stage = lock(stage()).clone();
     let positions: Vec<Value> = stage
         .positions
         .iter()
