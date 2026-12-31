@@ -124,6 +124,14 @@ fn picks() -> &'static [std::sync::Mutex<Picked>; 2] {
     PICKS.get_or_init(|| [std::sync::Mutex::new(Picked::default()), std::sync::Mutex::new(Picked::default())])
 }
 
+/// Gives the size and the sound of the field picked in a picked place (None: the place is not SPORTS or PLACES).
+///
+/// Why: the worker asks it for each position in each block, and a copy of the whole field allocates.
+fn picked_sport(venue: Venue) -> Option<Sport> {
+    let slot = match venue { Venue::Sports => 0, Venue::Places => 1, _ => return None };
+    Some(picks()[slot].lock().unwrap_or_else(|poisoned| poisoned.into_inner()).sport)
+}
+
 /// Gives the field picked in a picked place (None: the place is not SPORTS or PLACES).
 ///
 /// Why: the pan, the marks and the store ask the picked field for its size and sound.
@@ -193,7 +201,7 @@ impl Venue {
             Venue::Hockey => sport_of(36.0, 20.0, 0.0, Some((0.2, 0.5)), true),
             Venue::Boxing => sport_of(14.0, 14.0, 0.0, Some((0.12, 0.5)), true),
             Venue::Swimming => sport_of(30.0, 16.0, 0.0, Some((0.3, 0.6)), true),
-            Venue::Sports | Venue::Places => picked(self).map(|field| field.sport),
+            Venue::Sports | Venue::Places => picked_sport(self),
             _ => None,
         }
     }

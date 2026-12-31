@@ -110,23 +110,44 @@ impl Room {
     pub fn hall() -> Self {
         Room { left: Side::new(0, HALL_SCALE, HALL_FEEDBACK, HALL_DAMP), right: Side::new(SPREAD * 2, HALL_SCALE, HALL_FEEDBACK, HALL_DAMP), gain: HALL_GAIN }
     }
-    /// Runs one block of send through the room. It gives (left, right). Why: the worker adds them to the mix.
-    pub fn run(&mut self, send: &[f64]) -> (Vec<f64>, Vec<f64>) {
-        send.iter().map(|send_sample| {
+    /// Runs one block of send through the room, into `left` and `right`. Why: the worker adds them to the mix.
+    pub fn run(&mut self, send: &[f64], left: &mut [f64], right: &mut [f64]) {
+        for ((send_sample, left), right) in send.iter().zip(left).zip(right) {
             let scaled = *send_sample as f32 * self.gain;
-            (self.left.run(scaled) as f64, self.right.run(scaled) as f64)
-        }).unzip()
+            *left = self.left.run(scaled) as f64;
+            *right = self.right.run(scaled) as f64;
+        }
+    }
+    /// Makes the room silent. Why: a place that changes its room starts the other one as new.
+    pub fn clear(&mut self) {
+        for side in [&mut self.left, &mut self.right] {
+            side.combs.iter_mut().for_each(|comb| {
+                comb.samples.fill(0.0);
+                (comb.position, comb.low) = (0, 0.0);
+            });
+            side.all_passes.iter_mut().for_each(|all_pass| {
+                all_pass.samples.fill(0.0);
+                all_pass.position = 0;
+            });
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// Gives the left side of the room for `impulse`.
+    fn left_of(room: &mut super::Room, impulse: &[f64]) -> Vec<f64> {
+        let (mut left, mut right) = (vec![0.0; impulse.len()], vec![0.0; impulse.len()]);
+        room.run(impulse, &mut left, &mut right);
+        left
+    }
+
     #[test]
     fn a_clap_rings_and_dies() {
         let mut room = super::Room::default();
         let mut impulse = vec![0.0; 48_000 * 3];
         impulse[0] = 1.0;
-        let (left, _) = room.run(&impulse);
+        let left = left_of(&mut room, &impulse);
         let energy = |samples: &[f64]| samples.iter().map(|sample| sample * sample).sum::<f64>();
         assert!(energy(&left[..24_000]) > 0.0, "it rings");
         assert!(energy(&left[120_000..]) < energy(&left[..24_000]) * 1e-3, "and dies");
@@ -137,7 +158,7 @@ mod tests {
         let tail = |mut room: super::Room| {
             let mut impulse = vec![0.0; 48_000 * 2];
             impulse[0] = 1.0;
-            let (left, _) = room.run(&impulse);
+            let left = left_of(&mut room, &impulse);
             let energy = |samples: &[f64]| samples.iter().map(|sample| sample * sample).sum::<f64>();
             energy(&left[48_000..]) / energy(&left[..24_000])
         };
