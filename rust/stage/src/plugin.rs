@@ -5,7 +5,7 @@
 //! Why a separate file: the host contract (wbs_plugin) is a different job from the stage itself (lib.rs). lib.rs
 //! re-exports `plug`, which the Tap host calls when it starts.
 
-use wbs_plugin::reply::loads_obj;
+use wbs_plugin::reply::loads_object;
 use wbs_plugin::{json_reply, Plugin, RouteResult};
 
 /// The STAGE's plugin. Why: the host routes /api/stage and asks for the devices through it.
@@ -34,7 +34,7 @@ impl Plugin for StagePlugin {
     /// Applies a POST /api/stage. Why: the face and the parameters set the stage through this path.
     fn post(&self, path: &str, body: &str) -> Option<RouteResult> {
         match path {
-            "/api/stage" => Some(loads_obj(body).and_then(|object| crate::post(&object)).map(|reply| json_reply(&reply))),
+            "/api/stage" => Some(loads_object(body).and_then(|object| crate::post(&object)).map(|reply| json_reply(&reply))),
             _ => None,
         }
     }
@@ -100,8 +100,8 @@ fn hop(flow: &str) -> Option<wbs_plugin::path::Hop> {
 /// - Each M477 master (stage/master/<number>/…): FORMAT and MASTER LEVEL.
 ///
 /// Why: other control systems must read and set the stage without the face.
-pub fn params() -> Vec<wbs_plugin::params::Param> {
-    use wbs_plugin::params::Param;
+pub fn params() -> Vec<wbs_plugin::params::Parameter> {
+    use wbs_plugin::params::Parameter;
     const MODULE: &str = "stage";
     const API: &str = "/api/stage";
     let level_range = crate::LEVEL_RANGE;
@@ -109,18 +109,18 @@ pub fn params() -> Vec<wbs_plugin::params::Param> {
     for number in 1..=crate::POSITIONS {
         let (path, title, pointer) = (format!("stage/{number}"), format!("STAGE {number}"), format!("/positions/{}", number - 1));
         let body = |key: &str| format!(r#"{{"n": {number}, "{key}": $v}}"#);
-        parameters.push(Param::number(MODULE, format!("{path}/level"), format!("{title} · LEVEL"), level_range[0], level_range[1], "dB", 0.1).read(API, format!("{pointer}/level_db")).write(API, body("level_db")).on_air());
-        parameters.push(Param::boolean(MODULE, format!("{path}/on"), format!("{title} · ON")).read(API, format!("{pointer}/on")).write(API, body("on")).on_air());
-        parameters.push(Param::number(MODULE, format!("{path}/x"), format!("{title} · LEFT–RIGHT"), -1.0, 1.0, "", 0.01).read(API, format!("{pointer}/x")).write(API, body("x")));
-        parameters.push(Param::number(MODULE, format!("{path}/y"), format!("{title} · FRONT–BACK"), 0.0, 1.0, "", 0.01).read(API, format!("{pointer}/y")).write(API, body("y")));
-        parameters.push(Param::number(MODULE, format!("{path}/z"), format!("{title} · HEIGHT"), -1.0, 1.0, "", 0.01).read(API, format!("{pointer}/z")).write(API, body("z")));
-        parameters.push(Param::text(MODULE, format!("{path}/input"), format!("{title} · INPUT")).read(API, format!("{pointer}/flow")).write(API, body("flow")).on_air());
+        parameters.push(Parameter::number(MODULE, format!("{path}/level"), format!("{title} · LEVEL"), level_range[0], level_range[1], "dB", 0.1).read(API, format!("{pointer}/level_db")).write(API, body("level_db")).on_air());
+        parameters.push(Parameter::boolean(MODULE, format!("{path}/on"), format!("{title} · ON")).read(API, format!("{pointer}/on")).write(API, body("on")).on_air());
+        parameters.push(Parameter::number(MODULE, format!("{path}/x"), format!("{title} · LEFT–RIGHT"), -1.0, 1.0, "", 0.01).read(API, format!("{pointer}/x")).write(API, body("x")));
+        parameters.push(Parameter::number(MODULE, format!("{path}/y"), format!("{title} · FRONT–BACK"), 0.0, 1.0, "", 0.01).read(API, format!("{pointer}/y")).write(API, body("y")));
+        parameters.push(Parameter::number(MODULE, format!("{path}/z"), format!("{title} · HEIGHT"), -1.0, 1.0, "", 0.01).read(API, format!("{pointer}/z")).write(API, body("z")));
+        parameters.push(Parameter::text(MODULE, format!("{path}/input"), format!("{title} · INPUT")).read(API, format!("{pointer}/flow")).write(API, body("flow")).on_air());
     }
     for number in 1..=crate::MASTERS {
         let (path, title, pointer) = (format!("stage/master/{number}"), format!("M477 {number}"), format!("/masters/{}", number - 1));
         let body = |key: &str| format!(r#"{{"master": {number}, "{key}": $v}}"#);
-        parameters.push(Param::options(MODULE, format!("{path}/format"), format!("{title} · FORMAT"), &crate::FORMATS).read(API, format!("{pointer}/format")).write(API, body("format")).on_air());
-        parameters.push(Param::number(MODULE, format!("{path}/level"), format!("{title} · MASTER LEVEL"), level_range[0], level_range[1], "dB", 0.1).read(API, format!("{pointer}/master_db")).write(API, body("master_db")).on_air());
+        parameters.push(Parameter::options(MODULE, format!("{path}/format"), format!("{title} · FORMAT"), &crate::FORMATS).read(API, format!("{pointer}/format")).write(API, body("format")).on_air());
+        parameters.push(Parameter::number(MODULE, format!("{path}/level"), format!("{title} · MASTER LEVEL"), level_range[0], level_range[1], "dB", 0.1).read(API, format!("{pointer}/master_db")).write(API, body("master_db")).on_air());
     }
     parameters
 }

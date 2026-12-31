@@ -11,7 +11,7 @@ use wbs_mxl::{engine, MxlFlow};
 use wbs_rackio::block_loop::{self, BlockWorker, Every, Seen};
 use wbs_rackio::lead::Lead;
 use wbs_rackio::pace::{loud64, loud_slice, Pace, MIXER_REST};
-use wbs_rackio::{peaks, Reader, MAX_BLOCK, MAX_CHANNELS, RING_S};
+use wbs_rackio::{peaks, Reader, MAXIMUM_BLOCK, MAXIMUM_CHANNELS, RING_SECONDS};
 
 /// The sample rate of the stage, in hertz.
 const RATE: u32 = 48000;
@@ -26,26 +26,26 @@ struct Input {
 }
 
 impl Input {
-    /// Gives the number of samples ready to read (at most MAX_BLOCK). It closes the reader when the flow is gone.
+    /// Gives the number of samples ready to read (at most MAXIMUM_BLOCK). It closes the reader when the flow is gone.
     ///
-    /// Why: the worker reads only what the writer wrote. When it is too far behind, it skips to the last MAX_BLOCK.
+    /// Why: the worker reads only what the writer wrote. When it is too far behind, it skips to the last MAXIMUM_BLOCK.
     fn available(&mut self) -> usize {
         let Some(reader) = &self.reader else { return 0 };
         let Some(head) = reader.head() else {
             self.reader = None;
             return 0;
         };
-        let ring_length = reader.len().max(1);
+        let ring_length = reader.ring_length().max(1);
         let mut available = (head + ring_length - self.cursor) % ring_length;
-        if available > MAX_BLOCK {
-            self.cursor = (head + ring_length - MAX_BLOCK) % ring_length;
-            available = MAX_BLOCK;
+        if available > MAXIMUM_BLOCK {
+            self.cursor = (head + ring_length - MAXIMUM_BLOCK) % ring_length;
+            available = MAXIMUM_BLOCK;
         }
         available
     }
     /// Lets all but the newest `frame_count` frames go. Why: what waited in an input while it was not the clock is old audio.
     fn keep(&mut self, frame_count: usize) {
-        if let Some((head, ring_length)) = self.reader.as_ref().and_then(|reader| reader.head().map(|head| (head, reader.len().max(1)))) {
+        if let Some((head, ring_length)) = self.reader.as_ref().and_then(|reader| reader.head().map(|head| (head, reader.ring_length().max(1)))) {
             self.cursor = (head + ring_length - frame_count.min(ring_length)) % ring_length;
         }
     }
@@ -56,7 +56,7 @@ impl Input {
         }
         let available = self.available().min(frame_count);
         let Some(reader) = &self.reader else { return Vec::new() };
-        let ring_length = reader.len().max(1);
+        let ring_length = reader.ring_length().max(1);
         let channels = reader.read(self.cursor, available);
         self.cursor = (self.cursor + available) % ring_length;
         let share = 1.0 / channels.len().max(1) as f64;
@@ -84,9 +84,9 @@ fn ensure_out(master_index: usize, channel_count: usize) -> Arc<MxlFlow> {
     }
     let mxl_engine = engine();
     let (id, label) = (out_id(master_index), out_label(master_index));
-    let flow = Arc::new(MxlFlow::new(&mxl_engine.shm_base_dir(), &mxl_engine.domain_id(), &id, &label, RATE, channel_count, RATE as usize * RING_S, 256, "rack"));
+    let flow = Arc::new(MxlFlow::new(&mxl_engine.shared_memory_base_folder(), &mxl_engine.domain_id(), &id, &label, RATE, channel_count, RATE as usize * RING_SECONDS, 256, "rack"));
     wbs_mxl::register_flow(flow.clone());
-    wbs_log::info("stage", &format!("writing {id} ({channel_count} ch)"));
+    wbs_log::information("stage", &format!("writing {id} ({channel_count} ch)"));
     stage.masters[master_index].out = Some(flow.clone());
     flow
 }
@@ -99,7 +99,7 @@ fn ensure_out(master_index: usize, channel_count: usize) -> Arc<MxlFlow> {
 fn frames(inputs: &mut [Input], lead: &mut Lead, now: Instant) -> usize {
     let available: Vec<Option<usize>> = inputs.iter_mut().map(|input| if input.reader.is_some() { Some(input.available()) } else { None }).collect();
     let was = lead.at();
-    let frame_count = lead.frames(&available, MAX_BLOCK, now);
+    let frame_count = lead.frames(&available, MAXIMUM_BLOCK, now);
     if let Some(input_index) = lead.at().filter(|_| lead.at() != was) {
         inputs[input_index].keep(frame_count);
     }
@@ -202,14 +202,14 @@ fn open_position(position_index: usize, input: &mut Input) -> Option<String> {
         return None;
     }
     match Reader::open(&input.source) {
-        Some(reader) if (1..=MAX_CHANNELS).contains(&reader.channels()) => {
+        Some(reader) if (1..=MAXIMUM_CHANNELS).contains(&reader.channels()) => {
             let why = (reader.rate() != RATE).then(|| format!("POSITION {}: {} Hz (the stage runs at 48 kHz)", position_index + 1, reader.rate()));
             input.cursor = reader.head().unwrap_or(0);
             lock(stage()).positions[position_index].label = reader.label();
             input.reader = Some(reader);
             why
         }
-        Some(reader) => Some(format!("POSITION {}: {} channels (1 … {MAX_CHANNELS})", position_index + 1, reader.channels())),
+        Some(reader) => Some(format!("POSITION {}: {} channels (1 … {MAXIMUM_CHANNELS})", position_index + 1, reader.channels())),
         None => Some(format!("POSITION {}: {} not found", position_index + 1, input.source)),
     }
 }
@@ -299,7 +299,7 @@ mod tests {
     fn one_pass_pans_a_position_into_a_master_on_the_ramp() {
         let _one = crate::tests::POSITIONS_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let home = engine();
-        let source = Arc::new(MxlFlow::new(&home.shm_base_dir(), &home.domain_id(), "stage-pass-input", "stage-pass-input", RATE, 1, 480_000, 256, "rack"));
+        let source = Arc::new(MxlFlow::new(&home.shared_memory_base_folder(), &home.domain_id(), "stage-pass-input", "stage-pass-input", RATE, 1, 480_000, 256, "rack"));
         source.set_clock_locked(false);
         source.birth();
         wbs_mxl::register_flow(source.clone());
@@ -327,7 +327,7 @@ mod tests {
         wbs_mxl::write_planar(&source, &[vec![0.5; 480]]);
         mixer.pass();
         let head = reader.head().expect("MASTER 1 was written");
-        let written = reader.read((head + reader.len() - 480) % reader.len(), 480);
+        let written = reader.read((head + reader.ring_length() - 480) % reader.ring_length(), 480);
         assert_eq!(written.len(), target.len());
         assert!(target.iter().any(|gain| *gain > 0.1), "the position is heard");
         for (channel, target_gain) in written.iter().zip(&target) {

@@ -27,7 +27,7 @@
 
 use std::sync::Arc;
 use wbs_mxl::{engine, MxlFlow};
-use wbs_rackio::RING_S;
+use wbs_rackio::RING_SECONDS;
 
 use crate::limiter::Limiter;
 use wbs_insert_dsp::Insert;
@@ -148,7 +148,7 @@ pub fn ensure(venue: Venue, zone_index: usize, zone: &mut Zone, channel_count: u
     }
     let mxl_engine = engine();
     let id = out_id(venue, zone_index);
-    let flow = Arc::new(MxlFlow::new(&mxl_engine.shm_base_dir(), &mxl_engine.domain_id(), &id, &out_label(venue, zone), 48000, channel_count, 48000 * RING_S, 256, "rack"));
+    let flow = Arc::new(MxlFlow::new(&mxl_engine.shared_memory_base_folder(), &mxl_engine.domain_id(), &id, &out_label(venue, zone), 48000, channel_count, 48000 * RING_SECONDS, 256, "rack"));
     wbs_mxl::register_flow(flow.clone());
     zone.out = Some(flow.clone());
     flow

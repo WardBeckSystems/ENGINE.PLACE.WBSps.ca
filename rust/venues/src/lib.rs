@@ -531,7 +531,7 @@ const READ_KEEP: std::time::Duration = std::time::Duration::from_secs(10);
 fn read_lately(flow: &MxlFlow, eager: bool) -> bool {
     flow.is_born()
         && (eager
-            || std::fs::metadata(std::path::Path::new(flow.flow_dir()).join("read.stamp"))
+            || std::fs::metadata(std::path::Path::new(flow.flow_folder()).join("read.stamp"))
                 .and_then(|metadata| metadata.modified())
                 .map_or(true, |marked| marked.elapsed().map_or(true, |age| age < READ_KEEP)))
 }
@@ -552,7 +552,7 @@ fn wake(venue: Venue) -> bool {
         RUNNING[venue_index(venue)].store(false, Ordering::Release);
         return false;
     }
-    wbs_log::info("venues", &format!("{}: in use, its worker starts", venue.name()));
+    wbs_log::information("venues", &format!("{}: in use, its worker starts", venue.name()));
     true
 }
 
@@ -563,7 +563,7 @@ pub(crate) fn retire(venue: Venue) -> bool {
     if wanted(venue) && RUNNING[venue_index(venue)].compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         return false;
     }
-    wbs_log::info("venues", &format!("{}: not in use, its worker stops", venue.name()));
+    wbs_log::information("venues", &format!("{}: not in use, its worker stops", venue.name()));
     true
 }
 
@@ -638,7 +638,7 @@ mod tests {
         flow.birth();
         assert!(wanted(venue), "a reader wants the zone");
         // The last reader left: its mark ages out, and the born flow alone keeps nothing running.
-        let stamp = std::fs::File::options().write(true).create(true).truncate(false).open(std::path::Path::new(flow.flow_dir()).join("read.stamp")).expect("the reader mark");
+        let stamp = std::fs::File::options().write(true).create(true).truncate(false).open(std::path::Path::new(flow.flow_folder()).join("read.stamp")).expect("the reader mark");
         stamp.set_modified(std::time::SystemTime::now() - 2 * READ_KEEP).expect("an old mark");
         assert!(!read_lately(&flow, false), "born, and nobody reads it any more");
         assert!(read_lately(&flow, true), "an outside reader leaves no mark: eager rings count");

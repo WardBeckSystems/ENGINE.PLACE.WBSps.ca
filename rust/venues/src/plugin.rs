@@ -9,7 +9,7 @@
 //! re-exports `plug`, which the Tap host calls when it starts.
 
 use crate::{Venue, VENUES};
-use wbs_plugin::reply::loads_obj;
+use wbs_plugin::reply::loads_object;
 use wbs_plugin::{json_reply, Plugin, RouteResult};
 
 /// The plugin of the places. Why: the host routes each /api/<place> through it.
@@ -74,7 +74,7 @@ impl Plugin for VenuesPlugin {
     /// Applies a POST /api/<place>. Why: the faces and the picks set the places through these paths.
     fn post(&self, path: &str, body: &str) -> Option<RouteResult> {
         let venue = venue(path)?;
-        Some(loads_obj(body).and_then(|body| crate::post(venue, &body)).map(|reply| json_reply(&reply)))
+        Some(loads_object(body).and_then(|body| crate::post(venue, &body)).map(|reply| json_reply(&reply)))
     }
 }
 

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use wbs_mxl::{engine, MxlFlow};
 use wbs_rackio::block_loop::{self, BlockWorker, Every};
 use wbs_rackio::lead::Lead;
-use wbs_rackio::{peaks_f64, IdleWait, Reader, MAX_BLOCK, MAX_CHANNELS, RING_S};
+use wbs_rackio::{peaks_of_double_samples, IdleWait, Reader, MAXIMUM_BLOCK, MAXIMUM_CHANNELS, RING_SECONDS};
 
 /// The sample rate of the places, in hertz.
 const RATE: u32 = 48000;
@@ -33,7 +33,7 @@ const QUIET: f64 = 1e-5;
 /// Why: fifteen places mixed silence for ever (user, 2026-12-13: "venues are consuming so much cpu"). After the tail
 /// a place rests: it writes silence and does no mixing until a sound or a change comes.
 const TAIL_SECONDS: f64 = 4.0;
-/// The pace of a resting place: one block each 80 milliseconds (under MAX_BLOCK, 100 milliseconds, so no input skips ahead).
+/// The pace of a resting place: one block each 80 milliseconds (under MAXIMUM_BLOCK, 100 milliseconds, so no input skips ahead).
 const REST_WAKE: Duration = Duration::from_millis(80);
 
 /// Tells if a block carries sound. Why: the rest of a place and the skip of a silent position.
@@ -66,26 +66,26 @@ pub(super) fn split_source(source: &str) -> (&str, Option<usize>) {
 }
 
 impl In {
-    /// Gives the number of samples ready to read (at most MAX_BLOCK). It closes the reader when the flow is gone.
+    /// Gives the number of samples ready to read (at most MAXIMUM_BLOCK). It closes the reader when the flow is gone.
     ///
-    /// Why: the worker reads only what the writer wrote. When it is too far behind, it skips to the last MAX_BLOCK.
+    /// Why: the worker reads only what the writer wrote. When it is too far behind, it skips to the last MAXIMUM_BLOCK.
     fn avail(&mut self) -> usize {
         let Some(reader) = &self.reader else { return 0 };
         let Some(head) = reader.head() else {
             self.reader = None;
             return 0;
         };
-        let ring_length = reader.len().max(1);
+        let ring_length = reader.ring_length().max(1);
         let mut available = (head + ring_length - self.cursor) % ring_length;
-        if available > MAX_BLOCK {
-            self.cursor = (head + ring_length - MAX_BLOCK) % ring_length;
-            available = MAX_BLOCK;
+        if available > MAXIMUM_BLOCK {
+            self.cursor = (head + ring_length - MAXIMUM_BLOCK) % ring_length;
+            available = MAXIMUM_BLOCK;
         }
         available
     }
     /// Lets all but the newest `frame_count` frames go. Why: what waited in an input while it was not the clock is old audio.
     fn keep(&mut self, frame_count: usize) {
-        if let Some((head, ring_length)) = self.reader.as_ref().and_then(|reader| reader.head().map(|head| (head, reader.len().max(1)))) {
+        if let Some((head, ring_length)) = self.reader.as_ref().and_then(|reader| reader.head().map(|head| (head, reader.ring_length().max(1)))) {
             self.cursor = (head + ring_length - frame_count.min(ring_length)) % ring_length;
         }
     }
@@ -99,7 +99,7 @@ impl In {
         }
         let available = self.avail().min(frame_count);
         let Some(reader) = &self.reader else { return Vec::new() };
-        let ring_length = reader.len().max(1);
+        let ring_length = reader.ring_length().max(1);
         let mut channels = reader.read(self.cursor, available);
         self.cursor = (self.cursor + available) % ring_length;
         if let (_, Some(picked_channel)) = split_source(&self.source) {
@@ -118,14 +118,14 @@ impl In {
             return None;
         }
         Some(match Reader::open(split_source(&self.source).0) {
-            Some(opened) if (1..=MAX_CHANNELS).contains(&opened.channels()) && opened.rate() == RATE => {
+            Some(opened) if (1..=MAXIMUM_CHANNELS).contains(&opened.channels()) && opened.rate() == RATE => {
                 self.cursor = opened.head().unwrap_or(0);
                 let label = match split_source(&self.source).1 { Some(picked_channel) => format!("{} · CH {}", opened.label(), picked_channel + 1), None => opened.label() };
                 self.reader = Some(opened);
                 Ok(label)
             }
             Some(opened) if opened.rate() != RATE => Err(format!("{} Hz (48 kHz here)", opened.rate())),
-            Some(opened) => Err(format!("{} channels (1 … {MAX_CHANNELS})", opened.channels())),
+            Some(opened) => Err(format!("{} channels (1 … {MAXIMUM_CHANNELS})", opened.channels())),
             None => Err(format!("{} not found", self.source)),
         })
     }
@@ -136,7 +136,7 @@ impl In {
         }
         let available = self.avail().min(frame_count);
         let Some(reader) = &self.reader else { return Vec::new() };
-        let ring_length = reader.len().max(1);
+        let ring_length = reader.ring_length().max(1);
         let mut channels = reader.read(self.cursor, available);
         self.cursor = (self.cursor + available) % ring_length;
         // One channel of the flow is picked (flow#n): only that channel. Past the last channel, the last channel.
@@ -188,9 +188,9 @@ fn ensure_out(venue: Venue, channel_count: usize) -> Arc<MxlFlow> {
     }
     let mxl_engine = engine();
     let (id, label) = (out_id(venue), out_label(venue));
-    let flow = Arc::new(MxlFlow::new(&mxl_engine.shm_base_dir(), &mxl_engine.domain_id(), &id, &label, RATE, channel_count, RATE as usize * RING_S, 256, "rack"));
+    let flow = Arc::new(MxlFlow::new(&mxl_engine.shared_memory_base_folder(), &mxl_engine.domain_id(), &id, &label, RATE, channel_count, RATE as usize * RING_SECONDS, 256, "rack"));
     wbs_mxl::register_flow(flow.clone());
-    wbs_log::info("venues", &format!("writing {id} ({channel_count} ch)"));
+    wbs_log::information("venues", &format!("writing {id} ({channel_count} ch)"));
     state.master.out = Some(flow.clone());
     flow
 }
@@ -242,7 +242,7 @@ fn delayed(position: &mut Position, block: &[f64], target: f64, glide: f64, line
 fn frames(inputs: &mut [In], lead: &mut Lead, now: Instant) -> usize {
     let available: Vec<Option<usize>> = inputs.iter_mut().map(|input| if input.reader.is_some() { Some(input.avail()) } else { None }).collect();
     let was = lead.at();
-    let frame_count = lead.frames(&available, MAX_BLOCK, now);
+    let frame_count = lead.frames(&available, MAXIMUM_BLOCK, now);
     if let Some(lead_index) = lead.at().filter(|_| lead.at() != was) {
         inputs[lead_index].keep(frame_count);
     }
@@ -492,7 +492,7 @@ impl<'retired> Mixer<'retired> {
             if block.is_empty() {
                 position.peak.clear();
             } else {
-                peaks_f64(std::slice::from_ref(block), &mut position.peak);
+                peaks_of_double_samples(std::slice::from_ref(block), &mut position.peak);
             }
             self.mix_position(format, position_index, position, block, &mut mix, &mut send);
         }
@@ -596,7 +596,7 @@ impl<'retired> Mixer<'retired> {
         apply_level(zone, &mut channels, talkback, self.step, frame_count);
         // The limiter last: nothing after it can drive the loudspeakers past its ceiling.
         zone.limiter.process(RATE, &mut channels);
-        peaks_f64(&channels, &mut zone.peak);
+        peaks_of_double_samples(&channels, &mut zone.peak);
         channels
     }
 }
@@ -642,7 +642,7 @@ fn open_position(venue: Venue, position_index: usize, input: &mut In) -> Option<
         return None;
     }
     match Reader::open(split_source(&input.source).0) {
-        Some(opened) if (1..=MAX_CHANNELS).contains(&opened.channels()) => {
+        Some(opened) if (1..=MAXIMUM_CHANNELS).contains(&opened.channels()) => {
             let why = (opened.rate() != RATE).then(|| format!("POSITION {}: {} Hz (the {} runs at 48 kHz)", position_index + 1, opened.rate(), venue.name()));
             input.cursor = opened.head().unwrap_or(0);
             lock(place(venue)).positions[position_index].label = match split_source(&input.source).1 {
@@ -652,7 +652,7 @@ fn open_position(venue: Venue, position_index: usize, input: &mut In) -> Option<
             input.reader = Some(opened);
             why
         }
-        Some(opened) => Some(format!("POSITION {}: {} channels (1 … {MAX_CHANNELS})", position_index + 1, opened.channels())),
+        Some(opened) => Some(format!("POSITION {}: {} channels (1 … {MAXIMUM_CHANNELS})", position_index + 1, opened.channels())),
         None => Some(format!("POSITION {}: {} not found", position_index + 1, input.source)),
     }
 }
@@ -702,7 +702,7 @@ fn apply_master(master: &mut super::Master, mix: &mut [Vec<f64>], step: f64) {
         }
     }
     master.gain = gain;
-    peaks_f64(mix, &mut master.peak);
+    peaks_of_double_samples(mix, &mut master.peak);
 }
 
 /// MONO: each channel gets the mean of all channels.
@@ -823,7 +823,7 @@ mod tests {
     fn one_pass_pans_a_position_into_the_mix_on_the_ramp() {
         let venue = Venue::Arena;
         let home = engine();
-        let source = Arc::new(MxlFlow::new(&home.shm_base_dir(), &home.domain_id(), "venues-pass-input", "venues-pass-input", RATE, 1, 480_000, 256, "rack"));
+        let source = Arc::new(MxlFlow::new(&home.shared_memory_base_folder(), &home.domain_id(), "venues-pass-input", "venues-pass-input", RATE, 1, 480_000, 256, "rack"));
         source.set_clock_locked(false);
         source.birth();
         wbs_mxl::register_flow(source.clone());
@@ -854,7 +854,7 @@ mod tests {
         wbs_mxl::write_planar(&source, &[vec![0.5; 480]]);
         mixer.pass();
         let head = reader.head().expect("the mix was written");
-        let written = reader.read((head + reader.len() - 480) % reader.len(), 480);
+        let written = reader.read((head + reader.ring_length() - 480) % reader.ring_length(), 480);
         assert_eq!(written.len(), target.len());
         assert!(target.iter().any(|gain| *gain > 0.1), "the position is heard");
         let step = 1.0 - (-1.0 / (RAMP_SECONDS * RATE as f64)).exp();
