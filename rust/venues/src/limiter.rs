@@ -30,7 +30,37 @@
 //! (Application Programming Interface)) and store.rs use it.
 
 use serde_json::{json, Map, Value};
-use wbs_insert_dsp::InsertSlot;
+use wbs_insert_dsp::{InsertProcessor, InsertSlot};
+use wbs_rackio::{Buffers, MAXIMUM_CHANNELS};
+
+/// Gives `channels` as slices on the stack, and how many are filled. Why: the inserts take slices, and a list of them
+/// would allocate in each block.
+pub(crate) fn slices_of(channels: &mut [Vec<f32>]) -> ([&mut [f32]; MAXIMUM_CHANNELS], usize) {
+    let channel_count = channels.len().min(MAXIMUM_CHANNELS);
+    let mut slices: [&mut [f32]; MAXIMUM_CHANNELS] = std::array::from_fn(|_| <&mut [f32]>::default());
+    slices.iter_mut().zip(channels).for_each(|(slice, channel)| *slice = channel);
+    (slices, channel_count)
+}
+
+/// Copies the channels of the zone (f64) into `buffers` (f32). Why: the inserts work in f32.
+pub(crate) fn as_single_precision<'buffers>(channels: &[Vec<f64>], buffers: &'buffers mut Buffers<f32>) -> &'buffers mut [Vec<f32>] {
+    let copies = buffers.silent(channels.len(), channels.first().map_or(0, Vec::len));
+    for (copy, channel) in copies.iter_mut().zip(channels) {
+        copy.iter_mut().zip(channel).for_each(|(single, sample)| *single = *sample as f32);
+    }
+    copies
+}
+
+/// Gives one meter of an insert by its name (0: it has none), with no allocation.
+fn meter(insert: &dyn InsertProcessor, wanted: &str) -> f64 {
+    let mut reading = 0.0;
+    insert.read_meters(&mut |name, value| {
+        if name == wanted {
+            reading = f64::from(value);
+        }
+    });
+    reading
+}
 
 /// The range of the LIMIT THRESHOLD on the panel, in decibels (dBFS + 20), as on the M466.
 pub const THRESHOLD_RANGE: [f64; 2] = [0.0, 20.0];
@@ -161,30 +191,31 @@ impl Limiter {
     /// Limits `channels` (planar, `rate` hertz) in place: the M466 limiter, then the hard ceiling. The LIMIT switch
     /// out: untouched.
     ///
-    /// Why: mix.rs calls it for each zone, after LEVEL, DIM, MUTE and TALK, just before the zone's flow.
-    pub fn process(&mut self, rate: u32, channels: &mut [Vec<f64>]) {
+    /// Why: mix.rs calls it for each zone, after LEVEL, DIM, MUTE and TALK, just before the zone's flow. The worker keeps
+    /// `buffers` for all its zones.
+    pub fn process(&mut self, rate: u32, channels: &mut [Vec<f64>], buffers: &mut Buffers<f32>) {
         let frame_count = channels.first().map(Vec::len).unwrap_or(0);
         if frame_count == 0 || (!self.on && !self.rms_on) {
             (self.gain_reduction_decibels, self.rms_gain_reduction_decibels) = (0.0, 0.0);
             return;
         }
-        let mut single_precision: Vec<Vec<f32>> =
-            channels.iter().map(|channel| channel.iter().map(|sample| *sample as f32).collect()).collect();
+        let single_precision = as_single_precision(channels, buffers);
         {
-            let mut channel_slices: Vec<&mut [f32]> = single_precision.iter_mut().map(|channel| channel.as_mut_slice()).collect();
+            let (mut slices, channel_count) = slices_of(single_precision);
+            let channel_slices = &mut slices[..channel_count];
             // The slow RMS stage first, so the peak limiter sees what the loudspeakers would get.
             if self.rms_on {
-                self.rms.dsp.process(rate, &mut channel_slices);
+                self.rms.dsp.process(rate, channel_slices);
             }
             if self.on {
-                self.dsp.dsp.process(rate, &mut channel_slices);
+                self.dsp.dsp.process(rate, channel_slices);
             }
         }
         self.rms_gain_reduction_decibels =
-            if self.rms_on { self.rms.dsp.meters()["gr_db"].as_f64().unwrap_or(0.0).abs() } else { 0.0 };
+            if self.rms_on { meter(&*self.rms.dsp, "gr_db").abs() } else { 0.0 };
         if !self.on {
             self.gain_reduction_decibels = 0.0;
-            for (channel, limited_channel) in channels.iter_mut().zip(&single_precision) {
+            for (channel, limited_channel) in channels.iter_mut().zip(single_precision.iter()) {
                 for (sample, limited) in channel.iter_mut().zip(limited_channel) {
                     *sample = *limited as f64;
                 }
@@ -192,12 +223,12 @@ impl Limiter {
             return;
         }
         let ceiling = 10f64.powf(self.ceiling_dbfs() / 20.0);
-        for (channel, limited_channel) in channels.iter_mut().zip(&single_precision) {
+        for (channel, limited_channel) in channels.iter_mut().zip(single_precision.iter()) {
             for (sample, limited) in channel.iter_mut().zip(limited_channel) {
                 *sample = (*limited as f64).clamp(-ceiling, ceiling);
             }
         }
-        let gain_reduction = self.dsp.dsp.meters()["lim_gr_db"].as_f64().unwrap_or(0.0);
+        let gain_reduction = meter(&*self.dsp.dsp, "lim_gr_db");
         self.gain_reduction_decibels = gain_reduction
             .max(self.gain_reduction_decibels - FALL_DECIBELS_PER_SECOND * frame_count as f64 / rate as f64)
             .max(0.0);
@@ -247,7 +278,7 @@ mod tests {
         for start in (0..length).step_by(256) {
             let end = (start + 256).min(length);
             let mut part: Vec<Vec<f64>> = channels.iter().map(|channel| channel[start..end].to_vec()).collect();
-            limiter.process(48000, &mut part);
+            limiter.process(48000, &mut part, &mut Buffers::new(2));
             for (channel, part_channel) in channels.iter_mut().zip(&part) {
                 channel[start..end].copy_from_slice(part_channel);
             }
@@ -274,13 +305,13 @@ mod tests {
         let mut limiter = Limiter::new();
         let mut channels = sine(-30.0);
         let original = channels.clone();
-        limiter.process(48000, &mut channels);
+        limiter.process(48000, &mut channels, &mut Buffers::new(2));
         assert!(channels.iter().flatten().zip(original.iter().flatten()).all(|(after, before)| (after - before).abs() < 1e-6));
         assert_eq!(limiter.json()["lim_led"], json!(false));
         limiter.set(Some(false), None, None);
         let mut hot = sine(0.0);
         let original = hot.clone();
-        limiter.process(48000, &mut hot);
+        limiter.process(48000, &mut hot, &mut Buffers::new(2));
         assert_eq!(hot, original);
     }
 
@@ -323,7 +354,7 @@ mod tests {
         limiter.set(Some(false), None, None);
         let mut programme = loud(1, -8.0);
         let original = programme.clone();
-        limiter.process(48000, &mut programme);
+        limiter.process(48000, &mut programme, &mut Buffers::new(2));
         assert!(programme.iter().flatten().zip(original.iter().flatten()).all(|(after, before)| (after - before).abs() < 1e-6));
     }
 

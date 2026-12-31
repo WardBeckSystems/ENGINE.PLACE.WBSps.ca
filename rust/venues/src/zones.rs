@@ -26,8 +26,8 @@
 //! state, the API (Application Programming Interface)), mix.rs (the audio) and store.rs use it.
 
 use std::sync::Arc;
-use wbs_mxl::{engine, MxlFlow};
-use wbs_rackio::RING_SECONDS;
+use wbs_mxl::MxlFlow;
+use wbs_rackio::MAXIMUM_CHANNELS;
 
 use crate::limiter::Limiter;
 use wbs_insert_dsp::InsertSlot;
@@ -82,6 +82,8 @@ pub struct Zone {
     pub sensing_label: String,
     pub ambient: InsertSlot,
     pub out: Option<Arc<MxlFlow>>,
+    /// The channels of the last programme that was opened (None: there was none). The flow follows it (clerk.rs).
+    pub programme_width: Option<usize>,
 }
 
 /// Gives a zone's M417, out until AMBIENT is pressed. Why: new and restored zones.
@@ -94,7 +96,7 @@ pub fn ambient_compensator() -> InsertSlot {
 impl Zone {
     /// Makes a zone named `name` at (x, y), with the console's master as its source. Why: new and restored zones.
     pub fn new(name: &str, (across, depth): (f64, f64)) -> Zone {
-        Zone { name: name.into(), across, depth, source: SOURCE_DEFAULT.into(), label: String::new(), level_decibels: 0.0, mute: false, dim: false, dim_decibels: DIM_DEFAULT_DECIBELS, mono: false, talkback_source: String::new(), talkback_label: String::new(), talk: false, gain: 0.0, talk_gain: 0.0, hold: 0, peak: Vec::new(), limiter: Limiter::new(), sensing_source: String::new(), sensing_label: String::new(), ambient: ambient_compensator(), out: None }
+        Zone { name: name.into(), across, depth, source: SOURCE_DEFAULT.into(), label: String::new(), level_decibels: 0.0, mute: false, dim: false, dim_decibels: DIM_DEFAULT_DECIBELS, mono: false, talkback_source: String::new(), talkback_label: String::new(), talk: false, gain: 0.0, talk_gain: 0.0, hold: 0, peak: Vec::with_capacity(MAXIMUM_CHANNELS), limiter: Limiter::new(), sensing_source: String::new(), sensing_label: String::new(), ambient: ambient_compensator(), out: None, programme_width: None }
     }
 }
 
@@ -134,32 +136,6 @@ pub fn out_id(venue: Venue, zone_index: usize) -> String {
 /// Gives the label of a zone's flow: "M477 <PLACE> <ZONE>". Why: the router and the meters show it.
 pub fn out_label(venue: Venue, zone: &Zone) -> String {
     format!("M477 {} {}", venue.name(), zone.name)
-}
-
-/// Gives the flow of zone `zone_index`, `channel_count` channels wide. It makes the flow again when the width changes.
-///
-/// Why: the source of a zone can change its width. The router must always find the flow.
-pub fn ensure(venue: Venue, zone_index: usize, zone: &mut Zone, channel_count: usize) -> Arc<MxlFlow> {
-    if let Some(flow) = &zone.out {
-        if flow.channel_count == channel_count {
-            return flow.clone();
-        }
-        drop_out(zone);
-    }
-    let mxl_engine = engine();
-    let id = out_id(venue, zone_index);
-    let flow = Arc::new(MxlFlow::new(&mxl_engine.shared_memory_base_folder(), &mxl_engine.domain_id(), &id, &out_label(venue, zone), 48000, channel_count, 48000 * RING_SECONDS, 256, "rack"));
-    wbs_mxl::register_flow(flow.clone());
-    zone.out = Some(flow.clone());
-    flow
-}
-
-/// Removes the flow of a zone. Why: a removed zone, or a zone that changes its width, must free its flow.
-pub fn drop_out(zone: &mut Zone) {
-    if let Some(flow) = zone.out.take() {
-        wbs_mxl::unregister_flow(&flow.flow_id);
-        flow.close();
-    }
 }
 
 /// Gives the name of a zone in eight characters, in capitals. It shortens the old long names (from a place saved
