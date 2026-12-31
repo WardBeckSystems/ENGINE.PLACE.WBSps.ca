@@ -285,6 +285,11 @@ fn number_field(body: &Map<String, Value>, key: &str, range: [f64; 2]) -> Result
     }
 }
 
+/// The most characters of the key and the name of a picked field.
+const LONGEST_NAME: usize = 64;
+/// The most fields whose moved marks are remembered. Why: the page has about a hundred fields.
+const MOST_FIELDS: usize = 512;
+
 /// Applies a picked field: its size and sound apply from now on. The marks go where they were last moved for this
 /// field, else to its home marks.
 ///
@@ -292,19 +297,22 @@ fn number_field(body: &Map<String, Value>, key: &str, range: [f64; 2]) -> Result
 fn pick(venue: Venue, field: &Value) -> Result<(), String> {
     let old = picked(venue).ok_or("only /api/sports and /api/places pick a field")?;
     let key = field.get("key").and_then(Value::as_str).filter(|text| !text.is_empty()).ok_or("pick.key is missing")?.to_string();
+    if key.chars().count() > LONGEST_NAME {
+        return Err(format!("pick.key: at most {LONGEST_NAME} characters"));
+    }
     let number_of = |key: &str| field.get(key).and_then(Value::as_f64);
     let pair = |key: &str| field.get(key).and_then(Value::as_array).filter(|array| array.len() == 2).and_then(|pair_array| Some((pair_array[0].as_f64()?, pair_array[1].as_f64()?)));
     let (half_across, half_into) = pair("half").ok_or("pick.half must be [across, into] metres")?;
-    let home_marks: Vec<(f64, f64)> = field.get("home").and_then(Value::as_array).map(|array| array.iter().filter_map(|mark| {
+    let home_marks: Vec<(f64, f64)> = field.get("home").and_then(Value::as_array).map(|array| array.iter().take(POSITIONS).filter_map(|mark| {
         let coordinates = mark.as_array()?;
         Some(venue.clamp(coordinates.first()?.as_f64()?, coordinates.get(1)?.as_f64()?))
     }).collect()).unwrap_or_default();
     let field = Picked {
         key: key.clone(),
-        name: field.get("name").and_then(Value::as_str).unwrap_or(&key).to_uppercase(),
+        name: field.get("name").and_then(Value::as_str).unwrap_or(&key).to_uppercase().chars().take(LONGEST_NAME).collect(),
         sport: Sport {
             half: (half_across.clamp(0.05, 20000.0), half_into.clamp(0.05, 20000.0)),
-            near: number_of("near").unwrap_or(0.0).max(0.0),
+            near: number_of("near").unwrap_or(0.0).clamp(0.0, 20000.0),
             room: pair("room").map(|(centre, edge)| (centre.clamp(0.0, 1.0), edge.clamp(0.0, 1.0))),
             hall: field.get("hall").is_some_and(wbs_values::is_switched_on),
             late: field.get("late").is_none_or(wbs_values::is_switched_on),
@@ -319,7 +327,7 @@ fn pick(venue: Venue, field: &Value) -> Result<(), String> {
         return Ok(());
     }
     let mut state = lock(place(venue));
-    if !old.key.is_empty() {
+    if !old.key.is_empty() && (state.marks.len() < MOST_FIELDS || state.marks.contains_key(&old.key)) {
         let was = state.positions.iter().map(|position| (position.across, position.depth)).collect();
         state.marks.insert(old.key, was);
     }
@@ -668,5 +676,16 @@ mod tests {
         pick(venue, &field_of("a", 0.1)).unwrap();
         assert_eq!(lock(place(venue)).positions[3].across, 0.5, "back where it was moved");
         assert!(pick(Venue::Arena, &field_of("a", 0.0)).is_err());
+        // a page cannot fill the memory with fields
+        assert!(pick(venue, &field_of(&"k".repeat(LONGEST_NAME + 1), 0.0)).is_err());
+        let mut large = field_of("large", 0.2);
+        (large["name"], large["home"]) = (json!("n".repeat(5000)), json!(vec![[0.2, 0.0]; 5000]));
+        pick(venue, &large).unwrap();
+        let taken = picked(venue).unwrap();
+        assert_eq!((taken.name.len(), taken.home.len()), (LONGEST_NAME, POSITIONS));
+        for number in 0..MOST_FIELDS + 10 {
+            pick(venue, &field_of(&format!("field {number}"), 0.0)).unwrap();
+        }
+        assert_eq!(lock(place(venue)).marks.len(), MOST_FIELDS);
     }
 }
