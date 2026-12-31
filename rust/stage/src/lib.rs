@@ -17,7 +17,7 @@
 //!
 //! This file holds the state, the API (Application Programming Interface) and the start. Other files:
 //! - pan.rs: the level, the width of a format, the pan and the home marks.
-//! - mix.rs: the worker thread (the audio).
+//! - mix.rs: the worker thread (the audio), and clerk.rs its work with flows and texts, on another thread.
 //! - render.rs: the mix of one block (`pan_into`, `master_into`), which tests/golden.rs checks against tests/golden/
 //!   (after a meant change of the sound: `WBS_GOLDEN_BLESS=1 cargo test -p wbs-stage --test golden`).
 //! - store.rs: the settings in stage.json.
@@ -30,6 +30,7 @@
 //!
 //! The Tap keeps the settings in stage.json beside the log.
 
+mod clerk;
 mod mix;
 mod pan;
 mod plugin;
@@ -42,6 +43,7 @@ pub use plugin::plug;
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use pan::{pan_on, WIDEST};
 use store::save;
 use wbs_mxl::MxlFlow;
 use wbs_rackio::lock;
@@ -96,14 +98,14 @@ impl Position {
     /// Makes position `position_index` (0-based) on its home mark, at 0 decibels, on. Why: the stage starts with sixteen of them.
     fn new(position_index: usize) -> Position {
         let (across, depth) = home(position_index);
-        Position { flow: String::new(), label: String::new(), across, depth, pull: 0.0, level_decibels: 0.0, on: true, peak: Vec::new(), gains: Default::default() }
+        Position { flow: String::new(), label: String::new(), across, depth, pull: 0.0, level_decibels: 0.0, on: true, peak: Vec::with_capacity(1), gains: std::array::from_fn(|_| Vec::with_capacity(WIDEST)) }
     }
-    /// Gives the target gains on each channel of `format`: the pan times the level (0 when OFF).
+    /// Gives the target gains on each channel of a mix of `width` channels: the pan times the level (0 when OFF).
     ///
     /// Why: the worker ramps the live gains to these targets.
-    fn target(&self, format: &str) -> Vec<f64> {
+    fn target(&self, width: usize) -> [f64; WIDEST] {
         let level = if self.on { level_gain(self.level_decibels) } else { 0.0 };
-        pan(format, self.across, self.depth).into_iter().map(|gain| gain * level).collect()
+        pan_on(width, self.across, self.depth).map(|gain| gain * level)
     }
 }
 
@@ -116,6 +118,13 @@ struct Master {
     gain: f64,
     peak: Vec<f32>,
     out: Option<Arc<MxlFlow>>,
+}
+
+impl Master {
+    /// Tells if the output is there, as wide as the FORMAT. Why: the worker asks for it, and the clerk makes it (clerk.rs).
+    fn has_its_output(&self) -> bool {
+        self.out.as_ref().is_some_and(|flow| flow.channel_count == channels_of(&self.format))
+    }
 }
 
 /// The whole stage: the positions, the masters and the last error of the receivers.
@@ -131,7 +140,7 @@ fn stage() -> &'static Mutex<Stage> {
     STAGE.get_or_init(|| {
         Mutex::new(Stage {
             positions: (0..POSITIONS).map(Position::new).collect(),
-            masters: std::array::from_fn(|master_index| Master { format: DEFAULT_FORMATS[master_index].into(), master_decibels: 0.0, gain: 0.0, peak: Vec::new(), out: None }),
+            masters: std::array::from_fn(|master_index| Master { format: DEFAULT_FORMATS[master_index].into(), master_decibels: 0.0, gain: 0.0, peak: Vec::with_capacity(WIDEST), out: None }),
             error: String::new(),
         })
     })
@@ -366,10 +375,10 @@ mod tests {
         assert!((20.0 * level_gain(99.0).log10() - 10.0).abs() < 1e-9, "no taller than +10");
         let mut position = Position::new(0);
         position.level_decibels = -6.0;
-        let target = position.target("2.0");
+        let target = position.target(2);
         assert!((power(&target) - level_gain(-6.0).powi(2)).abs() < 1e-9);
         position.on = false;
-        assert!(position.target("5.1").iter().all(|gain| *gain == 0.0));
+        assert!(position.target(6).iter().all(|gain| *gain == 0.0));
     }
 
     #[test]
