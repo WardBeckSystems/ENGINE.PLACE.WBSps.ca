@@ -822,6 +822,8 @@ mod tests {
     #[test]
     fn one_pass_pans_a_position_into_the_mix_on_the_ramp() {
         let venue = Venue::Arena;
+        // The rings of a test are in a folder of its own (wbs_log::test_folder), not in one that two programs share.
+        std::env::remove_var("WBS_SHM_BASE");
         let home = engine();
         let source = Arc::new(MxlFlow::new(&home.shared_memory_base_folder(), &home.domain_id(), "venues-pass-input", "venues-pass-input", RATE, 1, 480_000, 256, "rack"));
         source.set_clock_locked(false);
