@@ -199,7 +199,8 @@ pub fn devices() -> Vec<wbs_plugin::Device> {
             on: position.on && !position.flow.is_empty(),
             reads: (!position.flow.is_empty()).then(|| position.flow.clone()).into_iter().collect(),
             endpoints: vec![format!("/api/stage#{}", position_index + 1)],
-            extra: json!({"x": position.across, "y": position.depth, "z": position.pull, "level_db": position.level_decibels}),
+            // `input_places`: one input place, listed also while nothing is connected (XTM (Ward-Beck XTM console) issue 260)
+            extra: json!({"input_places": 1, "x": position.across, "y": position.depth, "z": position.pull, "level_db": position.level_decibels}),
             ..Default::default()
         })
         .collect();
