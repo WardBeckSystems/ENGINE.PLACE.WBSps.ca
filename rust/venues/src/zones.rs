@@ -30,7 +30,7 @@ use wbs_mxl::{engine, MxlFlow};
 use wbs_rackio::RING_SECONDS;
 
 use crate::limiter::Limiter;
-use wbs_insert_dsp::Insert;
+use wbs_insert_dsp::InsertSlot;
 use crate::Venue;
 
 /// The most zones a place has.
@@ -80,13 +80,13 @@ pub struct Zone {
     /// The AMBIENT key: the sensing microphone (a flow, or flow#n), its label, and the M417 (its `on` = the AMBIENT key).
     pub sensing_source: String,
     pub sensing_label: String,
-    pub ambient: Insert,
+    pub ambient: InsertSlot,
     pub out: Option<Arc<MxlFlow>>,
 }
 
 /// Gives a zone's M417, out until AMBIENT is pressed. Why: new and restored zones.
-pub fn ambient_compensator() -> Insert {
-    let mut insert = Insert::new("M417").expect("Plugin-Core lists the M417");
+pub fn ambient_compensator() -> InsertSlot {
+    let mut insert = InsertSlot::new("M417").expect("Plugin-Core lists the M417");
     insert.on = false;
     insert
 }

@@ -160,7 +160,7 @@ impl In {
 /// Runs a zone's M417 over its programme `channels`, keyed by the sensing microphone `key`.
 ///
 /// Why: the M417 (Plugin-Core) works in f32 planar, the zones in f64.
-fn ambient(insert: &mut wbs_insert_dsp::Insert, channels: &mut [Vec<f64>], key: &[f64]) {
+fn ambient(insert: &mut wbs_insert_dsp::InsertSlot, channels: &mut [Vec<f64>], key: &[f64]) {
     let mut single_precision: Vec<Vec<f32>> = channels.iter().map(|channel| channel.iter().map(|&sample| sample as f32).collect()).collect();
     let key_single_precision: Vec<f32> = key.iter().map(|&sample| sample as f32).collect();
     {

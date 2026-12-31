@@ -30,7 +30,7 @@
 //! (Application Programming Interface)) and store.rs use it.
 
 use serde_json::{json, Map, Value};
-use wbs_insert_dsp::Insert;
+use wbs_insert_dsp::InsertSlot;
 
 /// The range of the LIMIT THRESHOLD on the panel, in decibels (dBFS + 20), as on the M466.
 pub const THRESHOLD_RANGE: [f64; 2] = [0.0, 20.0];
@@ -74,15 +74,15 @@ pub struct Limiter {
     pub rms_window_seconds: f64,
     /// The M466R's gain reduction, decibels.
     pub rms_gain_reduction_decibels: f64,
-    dsp: Insert,
-    rms: Insert,
+    dsp: InsertSlot,
+    rms: InsertSlot,
 }
 
 impl Limiter {
     /// Makes a limiter: in, at THRESHOLD_DEFAULT, RELEASE_DEFAULT. Why: every new and restored zone has one.
     pub fn new() -> Limiter {
-        let dsp = Insert::new("M466L").expect("Plugin-Core inserts has the M466L");
-        let rms = Insert::new("M466R").expect("Plugin-Core inserts has the M466R");
+        let dsp = InsertSlot::new("M466L").expect("Plugin-Core inserts has the M466L");
+        let rms = InsertSlot::new("M466R").expect("Plugin-Core inserts has the M466R");
         let mut limiter = Limiter {
             on: true,
             threshold_decibels: THRESHOLD_DEFAULT,
