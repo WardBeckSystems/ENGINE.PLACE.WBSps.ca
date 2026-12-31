@@ -75,6 +75,8 @@
 //!
 //! The Tap keeps the settings in venues.json beside the log.
 
+mod clerk;
+mod inputs;
 mod limiter;
 mod marks;
 mod mix;
@@ -140,16 +142,17 @@ struct Position {
     gains: Vec<f64>,
     room: f64,
     /// The delay line of a late place: the last samples heard, the write index, and the delay now (in samples, gliding).
+    /// None: the line is new, and the delay starts where it is wanted.
     line: Vec<f64>,
     write_index: usize,
-    late: f64,
+    late: Option<f64>,
 }
 
 impl Position {
     /// Makes position `position_index` (0-based) of place `venue` on its home mark, at 0 decibels, on. Why: each place starts with sixteen.
     fn new(venue: Venue, position_index: usize) -> Position {
         let (across, depth) = home(venue, position_index);
-        Position { flow: String::new(), label: String::new(), across, depth, height: 0.0, level_decibels: 0.0, on: true, peak: Vec::new(), gains: Vec::new(), room: 0.0, line: Vec::new(), write_index: 0, late: 0.0 }
+        Position { flow: String::new(), label: String::new(), across, depth, height: 0.0, level_decibels: 0.0, on: true, peak: Vec::with_capacity(1), gains: Vec::with_capacity(pan::WIDEST), room: 0.0, line: Vec::new(), write_index: 0, late: None }
     }
     /// Gives the gain of the level (0 when OFF). Why: the worker multiplies the pan by it.
     fn gain(&self) -> f64 {
@@ -175,6 +178,33 @@ struct Place {
     error: String,
     /// A picked place: where the marks of each field were moved (its key → x, y ×16).
     marks: HashMap<String, Vec<(f64, f64)>>,
+    /// The worker rests: the clerk looks whether the place is in use (clerk.rs).
+    is_resting: bool,
+    /// The clerk found the resting place not in use.
+    is_unused: bool,
+}
+
+impl Place {
+    /// Gives the width that the mix is due to have: that of its FORMAT.
+    fn width_due(&self) -> usize {
+        channels_of(&self.master.format)
+    }
+
+    /// Gives the width that the flow of zone `zone_index` is due to have (None: no such zone): that of its programme (or of
+    /// the mix), else the one that it has, else stereo.
+    fn zone_width_due(&self, zone_index: usize) -> Option<usize> {
+        let zone = self.zones.get(zone_index)?;
+        if zone.source == zones::MIX {
+            return Some(self.master.out.as_ref().map_or(self.width_due(), |flow| flow.channel_count));
+        }
+        Some(zone.programme_width.or(zone.out.as_ref().map(|flow| flow.channel_count)).unwrap_or(2))
+    }
+
+    /// Tells if each output is there in the width that is due. Why: the worker asks for them, and the clerk makes them.
+    fn has_its_outputs(&self) -> bool {
+        let is_right = |flow: &Option<Arc<MxlFlow>>, width: usize| flow.as_ref().is_some_and(|flow| flow.channel_count == width);
+        is_right(&self.master.out, self.width_due()) && self.zones.iter().enumerate().all(|(zone_index, zone)| self.zone_width_due(zone_index).is_some_and(|width| is_right(&zone.out, width)))
+    }
 }
 
 /// Gives the index of a place in VENUES. Why: the state and the revisions are arrays in that order.
@@ -190,9 +220,11 @@ fn place(venue: Venue) -> &'static Mutex<Place> {
             Mutex::new(Place {
                 positions: (0..POSITIONS).map(|position_index| Position::new(listed_venue, position_index)).collect(),
                 zones: zones::home_zones(listed_venue).iter().map(|(name, home_mark)| Zone::new(name, *home_mark)).collect(),
-                master: Master { format: listed_venue.format0().into(), master_decibels: 0.0, gain: 0.0, peak: Vec::new(), out: None },
+                master: Master { format: listed_venue.format0().into(), master_decibels: 0.0, gain: 0.0, peak: Vec::with_capacity(pan::WIDEST), out: None },
                 error: String::new(),
                 marks: HashMap::new(),
+                is_resting: false,
+                is_unused: false,
             })
         })
     })[venue_index(venue)]
@@ -350,6 +382,9 @@ fn zone_source(body: &Map<String, Value>, key: &str) -> Result<Option<String>, S
 ///
 /// Why: the M495 on the face sets its zone through it.
 fn post_zone(venue: Venue, body: &Map<String, Value>) -> Result<(), String> {
+    if let Some(number) = body.get("zone_remove") {
+        return clerk::remove_zone(venue, number);
+    }
     let mut state = lock(place(venue));
     if let Some(name) = body.get("zone_add") {
         if state.zones.len() >= MOST_ZONES {
@@ -358,17 +393,6 @@ fn post_zone(venue: Venue, body: &Map<String, Value>) -> Result<(), String> {
         let zone_index = state.zones.len();
         let name = name.as_str().filter(|text| !text.trim().is_empty()).map(|text| text.trim().to_uppercase()).unwrap_or(format!("ZONE {}", zone_index + 1));
         state.zones.push(Zone::new(&name, venue.clamp(0.0, 0.0)));
-        bump(venue);
-        return Ok(());
-    }
-    if let Some(number) = body.get("zone_remove") {
-        let zone_index = number.as_u64().filter(|candidate| (1..=state.zones.len() as u64).contains(candidate)).ok_or("zone_remove: no such zone")? as usize - 1;
-        // The flow of the last zone goes. The zones after the removed one move down one number. The worker makes
-        // their flows again under the new numbers.
-        for zone in state.zones.iter_mut().skip(zone_index) {
-            zones::drop_out(zone);
-        }
-        state.zones.remove(zone_index);
         bump(venue);
         return Ok(());
     }
@@ -517,9 +541,15 @@ static RUNNING: [std::sync::atomic::AtomicBool; VENUES.len()] = [const { std::sy
 /// readers.rs), and the place runs; it stops when the last reader left. "Born" alone does not count: one look made a
 /// ring and kept its place running until the Tap stopped.
 fn wanted(venue: Venue) -> bool {
-    let state = lock(place(venue));
-    let read = |flow_slot: &Option<Arc<MxlFlow>>| flow_slot.as_ref().is_some_and(|flow| read_lately(flow, wbs_mxl::rings_eager()));
-    state.positions.iter().any(|position| !position.flow.is_empty()) || state.zones.iter().any(|zone| zone.talk || read(&zone.out)) || read(&state.master.out)
+    // The marks of the readers are files, so the look at them is after the lock: the worker needs it for each block.
+    let outputs: Vec<Arc<MxlFlow>> = {
+        let state = lock(place(venue));
+        if state.positions.iter().any(|position| !position.flow.is_empty()) || state.zones.iter().any(|zone| zone.talk) {
+            return true;
+        }
+        state.zones.iter().filter_map(|zone| zone.out.clone()).chain(state.master.out.clone()).collect()
+    };
+    outputs.iter().any(|flow| read_lately(flow, wbs_mxl::rings_eager()))
 }
 
 /// How long a reader's mark counts: a reader marks each second, so ten seconds without a mark is a reader that left.
@@ -567,7 +597,7 @@ pub(crate) fn retire(venue: Venue) -> bool {
     true
 }
 
-/// Tells if a worker may stop: the place is not in use. Why: mix.rs asks it at rest, before `retire`.
+/// Tells if a worker may stop: the place is not in use. Why: clerk.rs asks it at rest, before mix.rs calls `retire`.
 pub(crate) fn unused(venue: Venue) -> bool {
     !wanted(venue)
 }
@@ -590,7 +620,7 @@ pub fn start() {
         }).collect()
     });
     for venue in VENUES {
-        mix::outputs(venue);
+        clerk::make_outputs(venue);
         wake(venue);
     }
     std::thread::Builder::new()

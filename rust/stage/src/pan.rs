@@ -8,6 +8,9 @@
 use super::LEVEL_RANGE;
 use std::f64::consts::FRAC_PI_2;
 
+/// The channels of the widest format (5.1).
+pub(crate) const WIDEST: usize = 6;
+
 /// Converts a level in decibels to a gain. The bottom of LEVEL_RANGE (−60 decibels) is off (gain 0).
 ///
 /// Why: the height of a position and the MASTER LEVEL of an M477 are levels in decibels. The worker multiplies by gains.
@@ -35,14 +38,22 @@ pub fn channels_of(format: &str) -> usize {
 /// Why: where a position stands on the set is its pan (user, 2026-12-06: "the 3d space is where and how the mix is
 /// panned"). The power stays the same, so a position sounds equally loud at each place on the floor.
 pub fn pan(format: &str, across: f64, depth: f64) -> Vec<f64> {
+    let width = channels_of(format);
+    pan_on(width, across, depth)[..width].to_vec()
+}
+
+/// Gives the gains of `pan` for a mix of `width` channels (2, 4 or 6). The channels after them get 0.
+///
+/// Why: the worker asks it for each position in each block, and it allocates nothing.
+pub(crate) fn pan_on(width: usize, across: f64, depth: f64) -> [f64; WIDEST] {
     let across = across.clamp(-1.0, 1.0);
     let depth = depth.clamp(0.0, 1.0);
     let fraction = (across + 1.0) / 2.0;
     let (left, right) = ((fraction * FRAC_PI_2).cos(), (fraction * FRAC_PI_2).sin());
     let (front, back) = ((depth * FRAC_PI_2).sin(), (depth * FRAC_PI_2).cos());
-    match format {
-        "4.0" => vec![left * front, right * front, left * back, right * back],
-        "5.1" => {
+    match width {
+        4 => [left * front, right * front, left * back, right * back, 0.0, 0.0],
+        6 => {
             // The front uses three speakers: L–C to the left of the centre, C–R to the right of it.
             let (front_left, front_centre, front_right) = if across < 0.0 {
                 let angle = (across + 1.0) * FRAC_PI_2;
@@ -51,9 +62,9 @@ pub fn pan(format: &str, across: f64, depth: f64) -> Vec<f64> {
                 let angle = across * FRAC_PI_2;
                 (0.0, angle.cos(), angle.sin())
             };
-            vec![front_left * front, front_right * front, front_centre * front, 0.0, left * back, right * back]
+            [front_left * front, front_right * front, front_centre * front, 0.0, left * back, right * back]
         }
-        _ => vec![left, right],
+        _ => [left, right, 0.0, 0.0, 0.0, 0.0],
     }
 }
 

@@ -11,6 +11,9 @@
 use crate::venue::{Sport, Venue, LATEST_PICK_SECONDS};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
+/// The channels of the widest format (5.1).
+pub(crate) const WIDEST: usize = 6;
+
 /// Gives the number of mix channels for a format: 2.0 → 2, 4.0 → 4, 5.1 → 6.
 ///
 /// Why: the M477 master writes a flow as wide as its FORMAT.
@@ -22,13 +25,13 @@ pub fn channels_of(format: &str) -> usize {
     }
 }
 
-/// Gives the full-range speakers of a format: (channel, azimuth in degrees, 0 ahead, + to the right).
+/// Gives the full-range speakers of a mix of `width` channels: (channel, azimuth in degrees, 0 ahead, + to the right).
 ///
 /// Why: `direction` and `round` pan between these speakers. The LFE (Low-Frequency Effects) channel is not one of them.
-fn speakers(format: &str) -> &'static [(usize, f64)] {
-    match format {
-        "4.0" => &[(0, -45.0), (1, 45.0), (2, -135.0), (3, 135.0)],
-        "5.1" => &[(0, -30.0), (1, 30.0), (2, 0.0), (4, -110.0), (5, 110.0)],
+fn speakers(width: usize) -> &'static [(usize, f64)] {
+    match width {
+        4 => &[(0, -45.0), (1, 45.0), (2, -135.0), (3, 135.0)],
+        6 => &[(0, -30.0), (1, 30.0), (2, 0.0), (4, -110.0), (5, 110.0)],
         _ => &[(0, -90.0), (1, 90.0)],
     }
 }
@@ -38,16 +41,24 @@ fn speakers(format: &str) -> &'static [(usize, f64)] {
 ///
 /// Why: the round places pan by direction around the listener.
 pub fn direction(format: &str, azimuth_degrees: f64) -> Vec<f64> {
-    let mut gains = vec![0.0; channels_of(format)];
-    let speaker_list = speakers(format);
+    let width = channels_of(format);
+    direction_on(width, azimuth_degrees)[..width].to_vec()
+}
+
+/// Gives the gains of `direction` for a mix of `width` channels. The channels after them get 0. It allocates nothing.
+fn direction_on(width: usize, azimuth_degrees: f64) -> [f64; WIDEST] {
+    let mut gains = [0.0; WIDEST];
+    let speaker_list = speakers(width);
     if speaker_list.len() == 2 {
         let share = (azimuth_degrees.to_radians().sin() + 1.0) / 2.0;
         gains[0] = (share * FRAC_PI_2).cos();
         gains[1] = (share * FRAC_PI_2).sin();
         return gains;
     }
-    let mut ring: Vec<(usize, f64)> = speaker_list.to_vec();
-    ring.sort_by(|first, second| first.1.total_cmp(&second.1));
+    let mut room = [(0, 0.0); WIDEST];
+    let ring = &mut room[..speaker_list.len()];
+    ring.copy_from_slice(speaker_list);
+    ring.sort_unstable_by(|first, second| first.1.total_cmp(&second.1));
     let azimuth = azimuth_degrees.rem_euclid(360.0);
     for speaker_index in 0..ring.len() {
         let (first_channel, first_azimuth) = ring[speaker_index];
@@ -70,12 +81,12 @@ pub fn direction(format: &str, azimuth_degrees: f64) -> Vec<f64> {
 /// centre is the focus.
 ///
 /// Why: the ARENA, the STADIUM, the OPEN FIELD, the sports and the picked places use this pan.
-fn round(format: &str, across: f64, depth: f64) -> Vec<f64> {
+fn round(width: usize, across: f64, depth: f64) -> [f64; WIDEST] {
     let distance = across.hypot(depth).min(1.0);
-    let direction_gains = direction(format, across.atan2(depth) * 180.0 / PI);
-    let speaker_list = speakers(format);
+    let direction_gains = direction_on(width, across.atan2(depth) * 180.0 / PI);
+    let speaker_list = speakers(width);
     let even = 1.0 / speaker_list.len() as f64;
-    let mut gains = vec![0.0; channels_of(format)];
+    let mut gains = [0.0; WIDEST];
     for (channel, _) in speaker_list {
         gains[*channel] = ((1.0 - distance) * even + distance * direction_gains[*channel] * direction_gains[*channel]).sqrt();
     }
@@ -85,10 +96,10 @@ fn round(format: &str, across: f64, depth: f64) -> Vec<f64> {
 /// Gives the direct sound of the studio: across the front speakers, as the STAGE pans upstage (L … C … R).
 ///
 /// Why: the rooms put the sound in front of the listener.
-fn front(format: &str, across: f64) -> Vec<f64> {
+fn front(width: usize, across: f64) -> [f64; WIDEST] {
     let clamped = across.clamp(-1.0, 1.0);
-    let mut gains = vec![0.0; channels_of(format)];
-    if format == "5.1" {
+    let mut gains = [0.0; WIDEST];
+    if width == 6 {
         if clamped < 0.0 {
             let angle = (clamped + 1.0) * FRAC_PI_2;
             (gains[0], gains[2]) = (angle.cos(), angle.sin());
@@ -105,18 +116,28 @@ fn front(format: &str, across: f64) -> Vec<f64> {
 
 /// Gives the gains of a position at (x, y) in `venue`, for `format`.
 ///
-/// Why: the worker pans each position with it. Each place has its own law.
+/// Why: the tests check the law by the name of the format.
+#[cfg(test)]
 pub fn pan(venue: Venue, format: &str, across: f64, depth: f64) -> Vec<f64> {
+    let width = channels_of(format);
+    pan_on(venue, width, across, depth)[..width].to_vec()
+}
+
+/// Gives the gains of a position at (x, y) in `venue`, for a mix of `width` channels (2, 4 or 6). The channels after them
+/// get 0.
+///
+/// Why: the worker pans each position with it, in each block, and it allocates nothing. Each place has its own law.
+pub(crate) fn pan_on(venue: Venue, width: usize, across: f64, depth: f64) -> [f64; WIDEST] {
     let (across, depth) = venue.clamp(across, depth);
     match venue {
-        Venue::Arena | Venue::Stadium | Venue::OpenField => round(format, across, depth),
-        Venue::Bobsleigh | Venue::Tennis | Venue::PingPong | Venue::Hockey | Venue::Boxing | Venue::Swimming | Venue::Sports | Venue::Places => round(format, across, depth),
-        Venue::Studio => front(format, across),
-        Venue::Gathering => behind(format, across, ((depth - 0.25) / 0.75).clamp(0.0, 1.0) * FRAC_PI_4),
-        Venue::Audience => behind(format, across, ((depth - 0.3) / 0.7).clamp(0.0, 1.0) * PI / 3.0),
+        Venue::Arena | Venue::Stadium | Venue::OpenField => round(width, across, depth),
+        Venue::Bobsleigh | Venue::Tennis | Venue::PingPong | Venue::Hockey | Venue::Boxing | Venue::Swimming | Venue::Sports | Venue::Places => round(width, across, depth),
+        Venue::Studio => front(width, across),
+        Venue::Gathering => behind(width, across, ((depth - 0.25) / 0.75).clamp(0.0, 1.0) * FRAC_PI_4),
+        Venue::Audience => behind(width, across, ((depth - 0.3) / 0.7).clamp(0.0, 1.0) * PI / 3.0),
         // The stage is on the fronts. The stalls turn from the best seat (0.6) back. The back row is two thirds in
         // the surrounds.
-        Venue::ConcertHall => behind(format, across, ((depth - 0.6) / 0.4).clamp(0.0, 1.0) * (PI / 3.0) * 0.82),
+        Venue::ConcertHall => behind(width, across, ((depth - 0.6) / 0.4).clamp(0.0, 1.0) * (PI / 3.0) * 0.82),
     }
 }
 
@@ -127,11 +148,11 @@ pub fn pan(venue: Venue, format: &str, across: f64, depth: f64) -> Vec<f64> {
 /// - STUDIO AUDIENCE: it turns from the foot of the risers. The top tier is three quarters in the surrounds.
 ///
 /// Why: an audience behind the listener must come from behind.
-fn behind(format: &str, across: f64, angle: f64) -> Vec<f64> {
-    let mut gains = front(format, across);
-    let back = match format {
-        "4.0" => (2, 3),
-        "5.1" => (4, 5),
+fn behind(width: usize, across: f64, angle: f64) -> [f64; WIDEST] {
+    let mut gains = front(width, across);
+    let back = match width {
+        4 => (2, 3),
+        6 => (4, 5),
         _ => return gains,
     };
     gains.iter_mut().for_each(|gain| *gain *= angle.cos());
@@ -297,6 +318,7 @@ mod tests {
 
     #[test]
     fn a_pick_is_its_size_and_sound() {
+        let _one = crate::lock(&crate::mix::ONE_STUDIO); // the recorded blocks use SPORTS too
         let near = |first: f64, second: f64| (first - second).abs() < 1e-9;
         set_pick(Venue::Places, Picked { key: "x".into(), name: "X".into(), sport: Sport { half: (5000.0, 5000.0), near: 0.0, room: Some((0.1, 0.3)), hall: true, late: false }, home: vec![] });
         assert!(!Venue::Places.is_late() && Venue::Places.has_room() && Venue::Places.is_hall());

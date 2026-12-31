@@ -3,92 +3,70 @@
 //!
 //! Why a separate file: the audio path is a different job from the API (Application Programming Interface) and the state (lib.rs). Only lib.rs uses
 //! this file (`start` spawns `worker`). The sums of a block are render.rs (`pan_into`, `master_into`).
+//!
+//! The opener thread (wbs_rackio opener.rs, clerk.rs) opens and closes the inputs and makes the outputs, and each buffer
+//! stays from pass to pass, so that a pass opens no file and allocates nothing
+//! (WardBeckSystems/WBSps.ca-Site-building-tools#64; allocation_tests.rs is the proof).
 
-use super::{channels_of, level_gain, lock, master_into, out_id, out_label, pan_into, ramp_step, stage, REVISION};
-use std::sync::Arc;
+use super::{level_gain, lock, master_into, pan_into, ramp_step, stage, POSITIONS, REVISION};
+use crate::clerk::StageClerk;
+use crate::pan::WIDEST;
 use std::time::{Duration, Instant};
-use wbs_mxl::{engine, MxlFlow};
-use wbs_rackio::block_loop::{self, BlockWorker, Every, Seen};
+use wbs_rackio::block_loop::{self, BlockWorker, Seen};
 use wbs_rackio::lead::Lead;
-use wbs_rackio::pace::{loud64, loud_slice, Pace, MIXER_REST};
-use wbs_rackio::{peaks, Reader, MAXIMUM_BLOCK, MAXIMUM_CHANNELS, RING_SECONDS};
+use wbs_rackio::opener::Opener;
+use wbs_rackio::pace::{loud64, Pace, MIXER_REST};
+use wbs_rackio::{hold_peak, Buffers, HeldReader, HOUSE_RATE, MAXIMUM_BLOCK};
 
 /// The sample rate of the stage, in hertz.
-const RATE: u32 = 48000;
+pub(crate) const RATE: u32 = 48000;
 
-/// One position's receiver: its flow id, the open reader and the read cursor in the ring.
-///
-/// Why: the worker keeps a cursor for each position, so that it reads each sample one time.
+/// One position's receiver. The opener has the name of its flow.
 struct Input {
-    source: String,
-    reader: Option<Reader>,
-    cursor: usize,
+    reader: Option<HeldReader>,
+    /// The opener thread opens the flow now.
+    is_waiting: bool,
+    /// The mono block of the pass.
+    mono: Buffers<f64>,
+    /// The block counts: a flow is open, or about to be.
+    has_block: bool,
 }
 
 impl Input {
-    /// Gives the number of samples ready to read (at most MAXIMUM_BLOCK). It closes the reader when the flow is gone.
-    ///
-    /// Why: the worker reads only what the writer wrote. When it is too far behind, it skips to the last MAXIMUM_BLOCK.
-    fn available(&mut self) -> usize {
-        let Some(reader) = &self.reader else { return 0 };
-        let Some(head) = reader.head() else {
-            self.reader = None;
-            return 0;
-        };
-        let ring_length = reader.ring_length().max(1);
-        let mut available = (head + ring_length - self.cursor) % ring_length;
-        if available > MAXIMUM_BLOCK {
-            self.cursor = (head + ring_length - MAXIMUM_BLOCK) % ring_length;
-            available = MAXIMUM_BLOCK;
-        }
-        available
+    fn new(reader: Option<HeldReader>) -> Input {
+        Input { reader, is_waiting: false, mono: Buffers::new(1), has_block: false }
     }
-    /// Lets all but the newest `frame_count` frames go. Why: what waited in an input while it was not the clock is old audio.
-    fn keep(&mut self, frame_count: usize) {
-        if let Some((head, ring_length)) = self.reader.as_ref().and_then(|reader| reader.head().map(|head| (head, reader.ring_length().max(1)))) {
-            self.cursor = (head + ring_length - frame_count.min(ring_length)) % ring_length;
+
+    /// Gives the number of samples ready to read (at most MAXIMUM_BLOCK), or None with no flow. A flow that opens now
+    /// counts as an open one with no samples, so that it stays the clock.
+    fn available(&mut self) -> Option<usize> {
+        match &mut self.reader {
+            Some(reader) => Some(reader.available().unwrap_or(0)),
+            None => self.is_waiting.then_some(0),
         }
     }
+
     /// Reads `frame_count` samples and sums all channels to mono. Why: a position is one point on the stage.
-    fn take_mono(&mut self, frame_count: usize) -> Vec<f64> {
-        if self.reader.is_none() {
-            return Vec::new();
-        }
-        let available = self.available().min(frame_count);
-        let Some(reader) = &self.reader else { return Vec::new() };
-        let ring_length = reader.ring_length().max(1);
-        let channels = reader.read(self.cursor, available);
-        self.cursor = (self.cursor + available) % ring_length;
+    fn take_mono(&mut self, frame_count: usize) {
+        let mono = &mut self.mono.silent(1, frame_count)[0];
+        self.has_block = self.is_waiting;
+        // Why the check first: a read of a flow that its writer made again would make its old files again.
+        let Some(reader) = self.reader.as_mut().filter(|reader| !reader.is_let_go()) else { return };
+        self.has_block = true;
+        let ready = reader.available().unwrap_or(0).min(frame_count);
+        let channels = reader.read(ready, ready);
         let share = 1.0 / channels.len().max(1) as f64;
-        let mut mono = vec![0.0; frame_count];
-        for channel in &channels {
+        for channel in channels {
             for (mixed, sample) in mono.iter_mut().zip(channel) {
                 *mixed += f64::from(*sample) * share;
             }
         }
-        mono
     }
-}
 
-/// Gives master `master_index`'s output flow, `channel_count` channels wide. It makes the flow again when the width changes.
-///
-/// Why: a change of FORMAT changes the width of the mix. The router must always find the flow `out_id(master_index)`.
-fn ensure_out(master_index: usize, channel_count: usize) -> Arc<MxlFlow> {
-    let mut stage = lock(stage());
-    if let Some(flow) = &stage.masters[master_index].out {
-        if flow.channel_count == channel_count {
-            return flow.clone();
-        }
-        wbs_mxl::unregister_flow(&flow.flow_id);
-        flow.close();
+    /// Gives the block of the last `take_mono` (None: no flow).
+    fn block(&self) -> Option<&[f64]> {
+        self.has_block.then(|| self.mono.first(1)[0].as_slice())
     }
-    let mxl_engine = engine();
-    let (id, label) = (out_id(master_index), out_label(master_index));
-    let flow = Arc::new(MxlFlow::new(&mxl_engine.shared_memory_base_folder(), &mxl_engine.domain_id(), &id, &label, RATE, channel_count, RATE as usize * RING_SECONDS, 256, "rack"));
-    wbs_mxl::register_flow(flow.clone());
-    wbs_log::information("stage", &format!("writing {id} ({channel_count} ch)"));
-    stage.masters[master_index].out = Some(flow.clone());
-    flow
 }
 
 /// Gives the frames to mix now (0: wait): an input that gives frames in real time is the clock, else the wall clock
@@ -97,11 +75,14 @@ fn ensure_out(master_index: usize, channel_count: usize) -> Arc<MxlFlow> {
 /// Why: the first open input was the clock. When it was fed by the stage's own output, the mixer waited for itself for good
 /// (Ward-Beck-Audio-Tap#52).
 fn frames(inputs: &mut [Input], lead: &mut Lead, now: Instant) -> usize {
-    let available: Vec<Option<usize>> = inputs.iter_mut().map(|input| if input.reader.is_some() { Some(input.available()) } else { None }).collect();
+    let mut available = [None; POSITIONS];
+    available.iter_mut().zip(inputs.iter_mut()).for_each(|(frame_count, input)| *frame_count = input.available());
     let was = lead.at();
     let frame_count = lead.frames(&available, MAXIMUM_BLOCK, now);
     if let Some(input_index) = lead.at().filter(|_| lead.at() != was) {
-        inputs[input_index].keep(frame_count);
+        if let Some(reader) = &mut inputs[input_index].reader {
+            reader.keep(frame_count);
+        }
     }
     frame_count
 }
@@ -112,151 +93,170 @@ fn frames(inputs: &mut [Input], lead: &mut Lead, now: Instant) -> usize {
 struct Mixer {
     seen_revision: Seen,
     inputs: Vec<Input>,
-    /// Opens the receivers that are not open, at most once a second.
-    tries: Every,
+    /// The thread that opens and closes the inputs, and makes the outputs.
+    opener: Opener,
+    /// The monotonic clock. A test gives its own.
+    now: fn() -> Instant,
     lead: Lead,
     /// The pace: 2 milliseconds (5 milliseconds on the wall clock) while sound comes in or goes out, 20 milliseconds
     /// once all was silent for 4 seconds
     /// (Ward-Beck-Audio-Tap#38). Why: with nothing routed the stage mixed silence 200 times a second.
     pace: Pace,
     step: f64,
+    /// The mix of one master, before it is written.
+    mix: Buffers<f64>,
 }
 
 impl Mixer {
     /// Makes the worker with no receiver open yet.
-    fn new() -> Mixer {
+    fn new(now: fn() -> Instant, opener: Opener) -> Mixer {
         Mixer {
             seen_revision: Seen::new(),
-            inputs: Vec::new(),
-            tries: Every::new(Duration::from_secs(1)),
-            lead: Lead::new(RATE, Instant::now()),
-            pace: Pace::new(Instant::now(), Duration::from_millis(2), MIXER_REST),
+            inputs: (0..POSITIONS).map(|_| Input::new(None)).collect(),
+            opener,
+            now,
+            lead: Lead::new(RATE, now()),
+            pace: Pace::new(now(), Duration::from_millis(2), MIXER_REST),
             step: ramp_step(RATE),
+            mix: Buffers::new(WIDEST),
         }
     }
 
-    /// After a change by the user (a new revision): takes the flows that the positions have now.
-    fn follow_settings(&mut self) {
+    /// After a change by the user (a new revision): wants the flows that the positions have now.
+    fn follow_settings(&mut self, now: Instant) {
         if !self.seen_revision.changed(&REVISION) {
             return;
         }
-        self.pace.wake(Instant::now()); // a change by the user runs at the short pace at once
-        let want: Vec<String> = lock(stage()).positions.iter().map(|position| position.flow.clone()).collect();
-        if self.inputs.len() != want.len() {
-            self.inputs = want.iter().map(|flow| Input { source: flow.clone(), reader: None, cursor: 0 }).collect();
-        }
-        for (input, wanted) in self.inputs.iter_mut().zip(&want) {
-            if input.source != *wanted {
-                *input = Input { source: wanted.clone(), reader: None, cursor: 0 };
+        self.pace.wake(now); // a change by the user runs at the short pace at once
+        let stage = lock(stage());
+        for (place, (input, position)) in self.inputs.iter_mut().zip(&stage.positions).enumerate() {
+            if self.opener.source(place) != position.flow {
+                if let Some(reader) = input.reader.take() {
+                    self.opener.give_back(reader);
+                }
+                self.opener.want(place, &position.flow, now);
             }
         }
-        self.tries.now();
     }
 
-    /// Opens the receivers that are missing, at most once a second, and tells why the others stay closed.
-    fn open_missing(&mut self) {
-        if !(self.inputs.iter().any(|input| !input.source.is_empty() && input.reader.is_none()) && self.tries.due(Instant::now())) {
-            return;
+    /// Mixes the three masters from the blocks of the positions, sets the meters and writes the outputs, under one lock:
+    /// the opener thread takes an output out under it before it closes it (clerk.rs). A master whose FORMAT changed goes on
+    /// at its old width until the new output is there. Gives true when an output has sound.
+    fn mix_masters(&mut self) -> bool {
+        let Mixer { inputs, mix, step, .. } = self;
+        let mut stage = lock(stage());
+        let stage = &mut *stage;
+        for (position, input) in stage.positions.iter_mut().zip(inputs.iter()) {
+            match input.block() {
+                Some(block) => {
+                    position.peak.resize(1, 0.0);
+                    hold_peak(&mut position.peak[0], block.iter().map(|sample| *sample as f32), block.len(), HOUSE_RATE);
+                }
+                None => position.peak.clear(),
+            }
         }
-        let why: Vec<String> = self.inputs.iter_mut().enumerate().filter_map(|(position_index, input)| open_position(position_index, input)).collect();
-        lock(stage()).error = why.join("; ");
-    }
-
-    /// Reads one block of `frame_count` frames, mixes the three masters and writes them. Gives the wait.
-    fn mix_frames(&mut self, frame_count: usize, formats: &[String]) -> Duration {
-        let blocks: Vec<Vec<f64>> = self.inputs.iter_mut().map(|input| input.take_mono(frame_count)).collect();
-        let outputs: Vec<Arc<MxlFlow>> = formats.iter().enumerate().map(|(master_index, format)| ensure_out(master_index, channels_of(format))).collect();
-        let mixes = mix_masters(formats, &blocks, frame_count, self.step);
-        for (out, mix) in outputs.iter().zip(&mixes) {
+        let frame_count = inputs[0].mono.first(1)[0].len();
+        let mut heard = false;
+        for (master_index, master) in stage.masters.iter_mut().enumerate() {
+            let Some(out) = &master.out else { continue };
+            let width = out.channel_count;
+            let mix = mix.silent(width, frame_count);
+            for (position, input) in stage.positions.iter_mut().zip(inputs.iter()) {
+                if let Some(block) = input.block() {
+                    pan_into(block, &position.target(width), &mut position.gains[master_index], *step, mix);
+                }
+            }
+            master_into(mix, level_gain(master.master_decibels), &mut master.gain, *step);
+            master.peak.resize(width, 0.0);
+            for (held_peak, channel) in master.peak.iter_mut().zip(mix.iter()) {
+                hold_peak(held_peak, channel.iter().map(|sample| *sample as f32), frame_count, HOUSE_RATE);
+            }
             wbs_mxl::write_planar(out, mix);
+            heard |= loud64(mix);
         }
-        // On the wall clock (no input runs) a pass each 5 milliseconds is enough.
-        // Sound in or out keeps the short pace; at rest one pass each 20 milliseconds.
-        let wait = self.pace.after(blocks.iter().any(|block| loud_slice(block)) || mixes.iter().any(|mix| loud64(mix)), Instant::now());
-        if wait == MIXER_REST || self.lead.at().is_some() { wait } else { Duration::from_millis(5) }
+        heard
+    }
+
+    /// Asks for the outputs that are missing, or that have another width than their FORMAT.
+    fn want_outputs(&mut self) {
+        if !lock(stage()).masters.iter().all(super::Master::has_its_output) {
+            self.opener.ask();
+        }
     }
 }
 
 impl BlockWorker for Mixer {
-    /// Follows the settings and opens what is missing.
+    /// Follows the settings, gives back the inputs that are gone and takes those that were opened.
     fn rewire(&mut self) {
-        self.follow_settings();
-        self.open_missing();
+        let now = (self.now)();
+        self.follow_settings(now);
+        self.want_outputs();
+        let Mixer { inputs, opener, .. } = self;
+        for (place, input) in inputs.iter_mut().enumerate() {
+            if let Some(gone) = input.reader.take_if(|reader| reader.is_let_go()) {
+                opener.again(place, gone, now);
+            }
+        }
+        opener.meet(|place, reader| inputs[place].reader.replace(reader));
+        for (place, input) in inputs.iter_mut().enumerate() {
+            input.is_waiting = input.reader.is_none() && opener.is_waiting(place, now);
+        }
     }
 
     /// Mixes the block that is due and writes the masters. Gives the time to wait before the next pass.
     fn mix_block(&mut self) -> Duration {
-        let frame_count = frames(&mut self.inputs, &mut self.lead, Instant::now());
-        let formats: Vec<String> = lock(stage()).masters.iter().map(|master| master.format.clone()).collect();
+        let now = (self.now)();
+        let frame_count = frames(&mut self.inputs, &mut self.lead, now);
         if frame_count == 0 {
-            make_outputs(&formats);
-            return block_loop::wait_without_a_block(&self.pace);
+            return if self.pace.resting(now) { MIXER_REST } else { block_loop::WAIT_FOR_A_BLOCK };
         }
-        self.mix_frames(frame_count, &formats)
+        // Before the lock of the stage: a read waits while the Tap sleeps.
+        self.inputs.iter_mut().for_each(|input| input.take_mono(frame_count));
+        let is_heard = self.inputs.iter().any(|input| loud64(input.mono.first(1)));
+        let is_loud = self.mix_masters();
+        // On the wall clock (no input runs) a pass each 5 milliseconds is enough.
+        // Sound in or out keeps the short pace; at rest one pass each 20 milliseconds.
+        let wait = self.pace.after(is_heard || is_loud, (self.now)());
+        if wait == MIXER_REST || self.lead.at().is_some() { wait } else { Duration::from_millis(5) }
     }
 }
 
-/// Opens the receiver of position `position_index`, when it has a source and is not open. Gives what is wrong with it.
-fn open_position(position_index: usize, input: &mut Input) -> Option<String> {
-    if input.source.is_empty() || input.reader.is_some() {
-        return None;
-    }
-    match Reader::open(&input.source) {
-        Some(reader) if (1..=MAXIMUM_CHANNELS).contains(&reader.channels()) => {
-            let why = (reader.rate() != RATE).then(|| format!("POSITION {}: {} Hz (the stage runs at 48 kHz)", position_index + 1, reader.rate()));
-            input.cursor = reader.head().unwrap_or(0);
-            lock(stage()).positions[position_index].label = reader.label();
-            input.reader = Some(reader);
-            why
-        }
-        Some(reader) => Some(format!("POSITION {}: {} channels (1 … {MAXIMUM_CHANNELS})", position_index + 1, reader.channels())),
-        None => Some(format!("POSITION {}: {} not found", position_index + 1, input.source)),
-    }
-}
-
-/// Makes the output flows when a master has none yet. Why: the router must find them also before the first block.
-fn make_outputs(formats: &[String]) {
-    if lock(stage()).masters.iter().any(|master| master.out.is_none()) {
-        for (master_index, format) in formats.iter().enumerate() {
-            ensure_out(master_index, channels_of(format));
-        }
-    }
-}
-
-/// Pans each position's block into the three masters, applies the MASTER LEVEL and sets the meters, under one lock.
-fn mix_masters(formats: &[String], blocks: &[Vec<f64>], frame_count: usize, step: f64) -> Vec<Vec<Vec<f64>>> {
-    let mut mixes: Vec<Vec<Vec<f64>>> = formats.iter().map(|format| vec![vec![0.0; frame_count]; channels_of(format)]).collect();
-    let mut stage = lock(stage());
-    for (position, block) in stage.positions.iter_mut().zip(blocks) {
-        if block.is_empty() {
-            position.peak.clear();
-            continue;
-        }
-        peaks(&[block.iter().map(|sample| *sample as f32).collect::<Vec<f32>>()], &mut position.peak);
-        for (master_index, (format, mix)) in formats.iter().zip(mixes.iter_mut()).enumerate() {
-            pan_into(block, &position.target(format), &mut position.gains[master_index], step, mix);
-        }
-    }
-    for (master, mix) in stage.masters.iter_mut().zip(mixes.iter_mut()) {
-        master_into(mix, level_gain(master.master_decibels), &mut master.gain, step);
-        let single_precision: Vec<Vec<f32>> = mix.iter().map(|channel| channel.iter().map(|sample| *sample as f32).collect()).collect();
-        peaks(&single_precision, &mut master.peak);
-    }
-    mixes
-}
-
-/// Runs the stage for ever on this thread, in the loop that the audio workers share (wbs_rackio `block_loop`): it opens
-/// the receivers, reads each block, pans it, and writes the three mixes.
+/// Runs the stage for ever on this thread, in the loop that the audio workers share (wbs_rackio `block_loop`): it takes
+/// the receivers that were opened, reads each block, pans it, and writes the three mixes.
 ///
 /// Why: the stage is one thread, so that all positions and all masters use the same clock. Gains move on a 10 millisecond
 /// ramp, so that a position that the user drags makes no click.
 pub(super) fn worker() {
-    block_loop::run(Mixer::new, None);
+    let opener = Opener::start("stage-open", POSITIONS, StageClerk::default());
+    block_loop::run(move || Mixer::new(Instant::now, opener), None);
 }
+
+/// The recorded blocks of a run.
+#[cfg(test)]
+#[path = "recording_tests.rs"]
+mod recording_tests;
+
+/// The proof that a warm pass allocates nothing and opens no file, and what comes later.
+#[cfg(test)]
+#[path = "allocation_tests.rs"]
+mod allocation_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channels_of;
+    use std::sync::Arc;
+    use wbs_mxl::{engine, MxlFlow};
+    use wbs_rackio::Reader;
+
+    /// Does a pass, a look of the opener thread and a pass, until what was wanted is there.
+    fn settle(mixer: &mut Mixer, clerk: &mut StageClerk) {
+        for _look in 0..2 {
+            mixer.pass();
+            mixer.opener.desk().look(Instant::now(), clerk);
+        }
+        mixer.pass();
+    }
 
     /// The first input is fed by the output of the mixer itself: the output runs on, in real time, with and
     /// without another input (Ward-Beck-Audio-Tap#52).
@@ -270,7 +270,7 @@ mod tests {
             made
         };
         let (out, source) = (flow("out"), flow("src"));
-        let mut inputs: Vec<Input> = [&out, &source].iter().map(|made| Input { source: made.flow_id.clone(), reader: Some(Reader::Own((*made).clone())), cursor: 0 }).collect();
+        let mut inputs: Vec<Input> = [&out, &source].iter().map(|made| Input::new(HeldReader::new(Reader::Own((*made).clone())))).collect();
         let started = Instant::now();
         let mut lead = Lead::new(48000, started);
         let mut all = 0;
@@ -281,8 +281,7 @@ mod tests {
             }
             let frame_count = frames(&mut inputs, &mut lead, started + Duration::from_millis(5 * step));
             for input in inputs.iter_mut() {
-                let available = input.available().min(frame_count);
-                input.cursor = (input.cursor + available) % 480_000;
+                input.take_mono(frame_count);
             }
             if frame_count > 0 {
                 wbs_mxl::write_planar(&out, &[vec![0.0; frame_count]]);
@@ -310,14 +309,15 @@ mod tests {
             state.positions.iter_mut().for_each(|position| position.flow.clear());
             state.positions[0].flow = source.flow_id.clone();
         }
-        let mut mixer = Mixer::new();
-        mixer.pass(); // opens the receiver
+        let mut mixer = Mixer::new(Instant::now, Opener::new(POSITIONS));
+        settle(&mut mixer, &mut StageClerk::default()); // opens the receiver and makes the outputs
         // The gains and the clock start from here.
         let target = {
             let mut state = lock(stage());
             state.positions.iter_mut().for_each(|position| position.gains = Default::default());
             state.masters.iter_mut().for_each(|master| master.gain = 0.0);
-            state.positions[0].target(&state.masters[0].format)
+            let width = channels_of(&state.masters[0].format);
+            state.positions[0].target(width)[..width].to_vec()
         };
         // The output gets its ring before the block that the test reads, as a reader's want would give it one.
         let out = lock(stage()).masters[0].out.clone().expect("MASTER 1 has its flow");
